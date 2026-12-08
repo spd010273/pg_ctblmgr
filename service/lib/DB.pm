@@ -33,6 +33,21 @@ Readonly my $DEFAULT_TCP_KEEPALIVES_IDLE      => $CONFIG_CATALOG{'db_conn_tcp_ke
 Readonly my $DEFAULT_TCP_KEEPALIVES_INTERVAL  => $CONFIG_CATALOG{'db_conn_tcp_keepalives_interval'}->{value};
 Readonly my $DEFAULT_TCP_USER_TIMEOUT         => $CONFIG_CATALOG{'db_conn_tcp_user_timeout'}->{value};
 
+Readonly my $BAD_INDEX_SQLSTATES              => {
+    '0A000' => 'feature_not_supported',
+    '22001' => 'string_data_right_truncation',
+    '22023' => 'invalid_parameter_value',
+    '22P02' => 'invalid_text_representation',
+    '23505' => 'unique_violation',
+    '42601' => 'syntax_error',
+    '42703' => 'undefined_column',
+    '42704' => 'undefined_object',
+    '42710' => 'duplicate_object',
+    '42883' => 'undefined_function',
+    '42P01' => 'undefined_table',
+    '54000' => 'program_limit_exceeded',
+};
+
 $OUTPUT_AUTOFLUSH = 1;
 our $CONNECTION_MAP              :Export( :MANDATORY );
 our $LOCAL_PK_MAINTENANCE_OBJECT :Export( :MANDATORY );
@@ -1457,6 +1472,8 @@ sub replace_cache_table($$) :Export( :MANDATORY )
     $handle->do( 'SET client_min_messages TO DEFAULT' );
     $handle->do( 'COMMIT' );
 
+    &check_indexes( $handle, $pk_maintenance_object );
+
     _log(
         $LOG_LEVEL_DEBUG,
         "Cache table $name has been successfully replaced"
@@ -1984,12 +2001,13 @@ sub check_indexes($$) :Export( :MANDATORY )
 
     my $sth = $handle->prepare( $MANAGE_INDEXES );
 
-    return unless( $sth );
+    return 1 unless( $sth );
 
     $sth->bind_param( 1, $pk_maintenance_object );
 
-    return unless( $sth->execute() );
-    return unless( $sth->rows() > 0 );
+    return 1 unless( $sth->execute() );
+    return 0 unless( $sth->rows() > 0 );
+    my $other_error_count = 0;
 
     while( my $row = $sth->fetchrow_hashref() )
     {
@@ -1999,11 +2017,22 @@ sub check_indexes($$) :Export( :MANDATORY )
 
         unless( $handle->do( $statement ) )
         {
-            _log( $LOG_LEVEL_ERROR, "Failed to create supplimental index '$indname'" );
+            my $sqlstate = $handle->state // 'unknown';
+            
+            if( exists( $BAD_INDEX_SQLSTATES->{$sqlstate} ) )
+            {
+                my $error_string = $BAD_INDEX_SQLSTATES->{$sqlstate} // 'unknown';
+                _log( $LOG_LEVEL_ERROR, "Index '$indname' was not created. The index definition is invalid ($sqlstate - $error_string)" );
+            }
+            else
+            {
+                _log( $LOG_LEVEL_ERROR, "Failed to create supplimental index '$indname': $sqlstate" );
+                $other_error_count++;
+            }
         }
     }
 
-    return;
+    return $other_error_count;
 }
 
 sub check_ct_exists($$;$) :Export( :MANDATORY )
@@ -2162,24 +2191,24 @@ sub create_cache_table($$)
     $sth->finish();
     $handle->do( "ANALYZE $schema.$name" );
 
-    foreach my $columns( @{$ct_hash->{indexes}} )
-    {
-        my $index_name = $columns;
-        $index_name =~ s/[^[:alnum:]]/_/g;
-        my $full_index_name = "ix_$ct_hash->{name}_$index_name";
-
-        my $def = "CREATE INDEX $full_index_name "
-                . "ON $ct_hash->{schema}.$ct_hash->{name}( $columns )";
-
-        unless( $handle->do( $def ) )
-        {
-            _log(
-                $LOG_LEVEL_ERROR,
-                "Failure when creating index for columns ($columns) on "
-              . "$ct_hash->{schema}.$ct_hash->{name}"
-            );
-        }
-    }
+#    foreach my $columns( @{$ct_hash->{indexes}} )
+#    {
+#        my $index_name = $columns;
+#        $index_name =~ s/[^[:alnum:]]/_/g;
+#        my $full_index_name = "ix_$ct_hash->{name}_$index_name";
+#
+#        my $def = "CREATE INDEX $full_index_name "
+#                . "ON $ct_hash->{schema}.$ct_hash->{name}( $columns )";
+#
+#        unless( $handle->do( $def ) )
+#        {
+#            _log(
+#                $LOG_LEVEL_ERROR,
+#                "Failure when creating index for columns ($columns) on "
+#              . "$ct_hash->{schema}.$ct_hash->{name}"
+#            );
+#        }
+#    }
 
     _log( $LOG_LEVEL_DEBUG, "Cache Table $schema.$name created" );
     return;

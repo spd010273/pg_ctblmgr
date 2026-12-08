@@ -12,7 +12,7 @@ BEGIN
                 NEW.definition IS NOT DISTINCT FROM OLD.definition
             AND NEW.namespace IS NOT DISTINCT FROM OLD.namespace
             AND NEW.name IS NOT DISTINCT FROM OLD.name
-            AND NEW.indexes::VARCHAR IS NOT DISTINCT FROM OLD::VARCHAR
+            AND NEW.indexes::VARCHAR IS NOT DISTINCT FROM OLD.indexes::VARCHAR
           ) THEN
             -- Avoid dummy updates
             RETURN NEW;
@@ -30,10 +30,15 @@ BEGIN
                             NEW.name;
         END IF;
 
-        IF( NEW.indexes::VARCHAR IS DISTINCT FROM OLD.indexes::VARCHAR AND NEW.definition IS NOT DISTINCT FROM OLD.definition ) THEN
+        IF( NEW.unique_index::VARCHAR IS DISTINCT FROM OLD.unique_index::VARCHAR AND NEW.definition IS NOT DISTINCT FROM OLD.definition ) THEN
             -- Only fire index update in a transaction iff we're not also updating the definiton. We'll let the worker handle definition mediated updates to avoid a deadlock block party
             EXECUTE 'DROP INDEX IF EXISTS "ix_' || OLD.name || '"';
-            EXECUTE 'CREATE UNIQUE INDEX "ix_' || NEW.name || '" ON "' || NEW.namespace || '"."' || NEW.name || '" ( ' || array_to_string( NEW.indexes, ',' ) || ')';
+            EXECUTE 'CREATE UNIQUE INDEX "ix_' || NEW.name || '" ON "' || NEW.namespace || '"."' || NEW.name || '" ( ' || array_to_string( NEW.unique_index, ',' ) || ')';
+        END IF;
+
+        IF( NEW.not_null_unique::VARCHAR IS DISTINCT FROM OLD.not_null_unique::VARCHAR AND NEW.definition IS NOT DISTINCT FROM OLD.definition ) THEN
+            EXECUTE 'DROP INDEX IF EXISTS ix_null' || OLD.name || '"';
+            EXECUTE 'CREATE UNIQUE INDEX "ix_null"' || NEW.name || '" ON "' || NEW.namespace || '"."' || NEW.name || '" ( ' || array_to_string( NEW.not_null_unique, ',' ) || ')';
         END IF;
 
         PERFORM pg_notify(
