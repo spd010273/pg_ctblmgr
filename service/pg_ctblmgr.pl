@@ -1227,6 +1227,14 @@ sub worker_entrypoint($$)
                                 'Cache table definition has changed, replacing the '
                               . 'cache table'
                             );
+                            
+                            #worker cache refresh was here
+                            update_status( { status => $WORKER_STATUS_REPLACE } );
+
+                            unless( &replace_cache_table( $handle, $pk_maintenance_object ) )
+                            {
+                                _log( $LOG_LEVEL_FATAL, "Replacement of $CACHE_HASH->{name} failed" );
+                            }
 
                             &worker_cache_refresh(
                                 $handle,
@@ -1234,13 +1242,6 @@ sub worker_entrypoint($$)
                                 $filter_tables,
                                 $CACHE_HASH,
                             );
-
-                            update_status( { status => $WORKER_STATUS_REPLACE } );
-
-                            unless( &replace_cache_table( $handle, $pk_maintenance_object ) )
-                            {
-                                _log( $LOG_LEVEL_FATAL, "Replacement of $CACHE_HASH->{name} failed" );
-                            }
 
                             update_status( { status => $WORKER_STATUS_IDLE, replace => 0 } );
                         }

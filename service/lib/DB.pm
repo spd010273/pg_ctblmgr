@@ -1089,6 +1089,7 @@ sub get_ct_definition($$$) :Export( :MANDATORY )
             );
         }
 
+        $cache_hash->{columns} = {};
         $ct_sth = &try_query( $handle, $GET_TABLE_COLUMNS_DATATYPES, [ $cache_hash->{schema}, $cache_hash->{name} ] );
         while( $row = $ct_sth->fetchrow_hashref() )
         {
