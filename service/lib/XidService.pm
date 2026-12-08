@@ -19,7 +19,8 @@ use Errno;
 use Data::Dumper;
 use Socket;
 
-require 'sys/ioctl.ph';
+use constant SIOCGIFADDR => 0x8915;
+#require 'sys/ioctl.ph';
 
 use FindBin;
 use lib "$FindBin::Bin/lib";
@@ -41,6 +42,7 @@ our $XID_SERVICE_PID;
 my $XID_SERVICE_PORT;
 my $MAX_RESERVATION_TIME;
 my $CACHE_AGE_DEFAULT = 5;
+my $CLIENT_READ_TIMEOUT = 1;
 
 # DB lib globals
 our $CONFIG_MANAGER;
@@ -206,6 +208,299 @@ sub _rollback_and_disconnect($)
     return;
 }
 
+sub _release_slot_handle($)
+{
+    my( $handle ) = validate_pos(
+        @_,
+        { type => OBJECT }
+    );
+
+    return unless( $handle->ping() );
+
+    my $released = eval { $handle->do( 'ROLLBACK' ) };
+    unless( $released )
+    {
+        _log(
+            $LOG_LEVEL_WARNING,
+            'Failed to ROLLBACK placeholder transaction: '
+          . ( $EVAL_ERROR || $handle->errstr || 'unknown error' )
+          . ' - terminating bad connection.'
+        );
+
+        eval { $handle->disconnect(); 1 };
+    }
+
+    return;
+}
+
+sub _slot_age($$)
+{
+    my( $slot, $now ) = @_;
+
+    return undef unless( defined( $slot ) && defined( $slot->{created} ) );
+    return tv_interval( $slot->{created}, $now );
+}
+
+sub _should_retire_slot($$$$)
+{
+    my( $slot, $max_age_sec, $max_reservation_sec, $now ) = @_;
+
+    my $age = _slot_age( $slot, $now );
+
+    return 0 unless( defined( $age ) );
+    return 1 if( $age >= $max_reservation_sec );
+    return 0 if( defined( $slot->{reserved} ) );
+    return 1 if( $age >= $max_age_sec );
+
+    return 0;
+}
+
+sub _bucket_time($$)
+{
+    my( $bucket_times, $bucket_id ) = @_;
+
+    return $bucket_times->[$bucket_id] if( defined( $bucket_times->[$bucket_id] ) );
+
+    for( my $i = $#$bucket_times; $i >= 0; $i-- )
+    {
+        return $bucket_times->[$i] if( defined( $bucket_times->[$i] ) );
+    }
+
+    return 0;
+}
+
+sub _empty_slot()
+{
+    return {
+        xid      => undef,
+        handle   => undef,
+        created  => undef,
+        snapshot => undef,
+        reserved => undef,
+        next     => {
+            xid      => undef,
+            handle   => undef,
+            created  => undef,
+            snapshot => undef,
+            reserved => undef,
+        },
+    };
+}
+
+sub _retire_slot($$$)
+{
+    my( $slot, $bucket_id, $message ) = @_;
+
+    _log(
+        $LOG_LEVEL_DEBUG,
+        "Retiring snapshot $slot->{snapshot} (XID " . ( $slot->{xid} // 'none' )
+      . " for bucket id $bucket_id: $message"
+    );
+
+    _release_slot_handle( $slot->{handle} ) if( defined( $slot->{handle} ) );
+
+    $slot->{handle}   = undef;
+    $slot->{xid}      = undef;
+    $slot->{snapshot} = undef;
+    $slot->{created}  = undef;
+    $slot->{reserved} = undef;
+
+    return;
+}
+
+sub _promote_next($)
+{
+    my( $slot ) = @_;
+
+    $slot->{handle}   = $slot->{next}->{handle};
+    $slot->{xid}      = $slot->{next}->{xid};
+    $slot->{snapshot} = $slot->{next}->{snapshot};
+    $slot->{created}  = $slot->{next}->{created};
+    $slot->{reserved} = $slot->{next}->{reserved};
+
+    $slot->{next} = {
+        xid      => undef,
+        handle   => undef,
+        snapshot => undef,
+        created  => undef,
+        reserved => undef,
+    };
+
+    return;
+}
+
+sub _cache_age_limit()
+{
+    if( defined( $MAX_RESERVATION_TIME ) && $MAX_RESERVATION_TIME < $CACHE_AGE_DEFAULT )
+    {
+        return $MAX_RESERVATION_TIME;
+    }
+
+    return $CACHE_AGE_DEFAULT;
+}
+
+sub _open_listener($)
+{
+    my( $port ) = @_;
+    my $listen = IO::Socket::INET->new(
+        LocalPort => $port,
+        Proto     => 'tcp',
+        LocalAddr => '0.0.0.0',
+        Listen    => 10,
+        ReuseAddr => 1,
+    );
+
+    return unless( defined( $listen ) );
+
+    $listen->autoflush( 1 );
+
+    return( $listen, IO::Select->new( $listen ) );
+}
+
+sub _resize_buckets($$)
+{
+    my( $local_xid_map, $bucket_count ) = @_;
+
+    foreach my $bucket_id( sort { $a <=> $b } keys %$local_xid_map )
+    {
+        next if( $bucket_id < $bucket_count );
+
+        my $slot = $local_xid_map->{$bucket_id};
+
+        _release_slot_handle( $slot->{handle} ) if( defined( $slot->{handle} ) );
+        _release_slot_handle( $slot->{next}->{handle} ) if( defined( $slot->{next}->{handle} ) );
+
+        _log( $LOG_LEVEL_INFO, "Removing XID bucket $bucket_id after config reload" );
+
+        delete( $local_xid_map->{$bucket_id} );
+    }
+
+    for( my $bucket_id = 0; $bucket_id < $bucket_count; $bucket_id++ )
+    {
+        next if( defined( $local_xid_map->{$bucket_id} ) );
+
+        $local_xid_map->{$bucket_id} = _empty_slot();
+
+        _log( $LOG_LEVEL_INFO, "Adding XID bucket $bucket_id after reload" );
+    }
+
+    return;
+}
+
+sub _client_send($$)
+{
+    my( $client, $payload ) = @_;
+    my $sent = $client->send( $payload );
+
+    _log( $LOG_LEVEL_ERROR, "Failed to send snapshot response to client: $OS_ERROR" ) unless( defined( $sent ) );
+
+    return;
+}
+
+sub _client_read_request($)
+{
+    my( $client ) = @_;
+
+    my $selector = IO::Select->new( $client );
+
+    return unless( $selector->can_read( $CLIENT_READ_TIMEOUT ) );
+    my $data = '';
+    my $read = $client->recv( $data, 1024 );
+    return unless( defined( $read ) );
+
+    return $data;
+}
+
+sub _serve_snapshot($$$)
+{
+    my( $client, $local_xid_map, $snap_cache ) = @_;
+
+    my $client_id   = $client->peerhost() || 'unknown';
+    my $client_port = $client->peerport() || 'unknown';
+    my $data        = _client_read_request( $client );
+
+    if( !defined( $data ) )
+    {
+        _log( $LOG_LEVEL_ERROR, "Timeout or bad read request from $client_id:$client_port" );
+        return;
+    }
+
+    if( length( $data ) == 0 )
+    {
+        _log( $LOG_LEVEL_WARNING, "Empty snapshot request from $client_id:$client_port" );
+        return;
+    }
+
+    my $xid = 0 + $data; # int coersion
+
+    if( $xid <= 0 )
+    {
+        _log( $LOG_LEVEL_ERROR, "Invalid XID request ($xid) from $client_id:$client_port" );
+        return;
+    }
+
+    if( defined( $snap_cache->{$xid} ) )
+    {
+        my $cached = $snap_cache->{$xid};
+        my $slot   = defined( $cached->{bucket} ) ? $local_xid_map->{$cached->{bucket}} : undef;
+
+        if(
+             defined( $slot )
+             && defined( $slot->{snapshot} )
+             && $slot->{snapshot} eq $cached->{snapshot}
+          )
+        {
+            $slot->{reserved} = [gettimeofday()];
+            _client_send( $client, $cached->{snapshot} );
+            return;
+        }
+
+        delete( $snap_cache->{$xid} );
+    }
+
+    my $candidates = {};
+
+    foreach my $bucket_id( sort { $a <=> $b } keys %$local_xid_map )
+    {
+        my $current_slot  = $local_xid_map->{$bucket_id};
+        my $candidate_xid = $current_slot->{xid};
+
+        if( defined( $candidate_xid ) && $candidate_xid < $xid )
+        {
+            $candidates->{$candidate_xid} = $bucket_id;
+        }
+    }
+
+    if( scalar( keys %$candidates ) == 0 )
+    {
+        _client_send( $client, '-1' );
+        _log( $LOG_LEVEL_DEBUG, "No good candidate for XID $xid" );
+        return;
+    }
+
+    my @sorted_candidates  = sort { $a <=> $b } keys %$candidates;
+    my $best_candidate     = $sorted_candidates[-1];
+    my $best_candidate_ind = $candidates->{$best_candidate};
+    my $slot               = $local_xid_map->{$best_candidate_ind};
+    my $snapshot           = $slot->{snapshot};
+
+    _log(
+        $LOG_LEVEL_DEBUG,
+        "Received request for Snapshot of '$xid' or older, sent '$snapshot', ($best_candidate)"
+    );
+    _client_send( $client, $snapshot );
+
+    $slot->{reserved} = [ gettimeofday() ];
+
+    $snap_cache->{$xid} = {
+        snapshot => $snapshot,
+        bucket   => $best_candidate_ind,
+        age      => $slot->{reserved},
+    };
+
+    return;
+}
+
 sub new_xid_placeholder($$$$)
 {
     my( $new_handle, $new_xid, $new_snapshot, $xid_idle_timeout ) = validate_pos(
@@ -222,8 +517,17 @@ sub new_xid_placeholder($$$$)
         return 0 unless( $$new_handle );
     }
 
-    $$new_handle->do( "SET idle_session_timeout = ?", undef, $xid_idle_timeout );
-    $$new_handle->do( "SET idle_in_transaction_session_timeout = ?", undef, $xid_idle_timeout );
+    unless(
+            $$new_handle->do( "SET idle_session_timeout = ?", undef, $xid_idle_timeout )
+         && $$new_handle->do( "SET idle_in_transaction_session_timeout = ?", undef, $xid_idle_timeout )
+          )
+    {
+        _log(
+            $LOG_LEVEL_ERROR,
+            'Failed to set timeouts on placeholder connection: ' . ( $$new_handle->errstr // 'unknown error' )
+        );
+    }
+
     $$new_handle->do( 'BEGIN' );
 
     my $sth = $$new_handle->prepare( 'SELECT txid_current() AS xid' );
@@ -291,22 +595,15 @@ sub xid_service_entry() :Export( :MANDATORY )
     my $local_xid_map        = {};
     my $bucket_id            = 0;
 
+    unless( defined( $XID_BUCKET_COUNT ) && $XID_BUCKET_COUNT > 0 )
+    {
+        _log( $LOG_LEVEL_ERROR, 'xid_bucket_count is not a positive integer, no snapshots will be produced' );
+        $XID_BUCKET_COUNT = 0;
+    }
+
     for( $bucket_id = 0; $bucket_id < $XID_BUCKET_COUNT; $bucket_id++ )
     {
-        $local_xid_map->{$bucket_id} = {
-            xid      => undef,
-            handle   => undef,
-            created  => undef,
-            snapshot => undef,
-            reserved => undef,
-            next     => {
-                xid      => undef,
-                handle   => undef,
-                created  => undef,
-                snapshot => undef,
-                reserved => undef,
-            },
-        };
+        $local_xid_map->{$bucket_id} = _empty_slot();
     }
 
     unless( $ENABLE_FAST_DELETE )
@@ -316,7 +613,7 @@ sub xid_service_entry() :Export( :MANDATORY )
     }
 
     set_xid_service_pid( $PROCESS_ID );
-
+    $SIG{HUP} = sub { $got_sighup = 1; };
     $handle = &db_connect();
 
     unless( xid_service_register() )
@@ -326,21 +623,16 @@ sub xid_service_entry() :Export( :MANDATORY )
 
     set_program_name( $handle, 'pg_ctblmgr XID Reservation Service' );
 
-    my $listen = IO::Socket::INET->new(
-        LocalPort => $XID_SERVICE_PORT,
-        Proto     => 'tcp',
-        LocalAddr => '0.0.0.0',
-        Listen    => 10,
-        ReuseAddr => 1,
-    );
+    my( $listen, $select ) = _open_listener( $XID_SERVICE_PORT );
 
     if( !defined $listen )
     {
         croak( "Failed to listen on TCP port $XID_SERVICE_PORT: $OS_ERROR by $PROCESS_ID" );
     }
 
-    my $select = IO::Select->new( $listen );
     my $snap_cache = {};
+    my $bound_port = $XID_SERVICE_PORT;
+    my $cache_age  = _cache_age_limit();
 # Main loop
     while( 1 )
     {
@@ -360,50 +652,100 @@ sub xid_service_entry() :Export( :MANDATORY )
                 _log( $LOG_LEVEL_INFO, 'Fast delete has been disabled, XID service is exiting' );
                 exit( 0 );
             }
+            
+            $cache_age = _cache_age_limit();
+
+            if( !defined( $XID_BUCKET_COUNT ) || $XID_BUCKET_COUNT < 1 )
+            {
+                _log(
+                    $LOG_LEVEL_ERROR,
+                    'Invalid xid_bucket_count after reload, keeping '
+                  . scalar( keys %$local_xid_map ) . ' buckets'
+                );
+
+                $XID_BUCKET_COUNT = scalar( keys %$local_xid_map );
+            }
+            elsif( $XID_BUCKET_COUNT != scalar( keys %$local_xid_map ) )
+            {
+                _resize_buckets( $local_xid_map, $XID_BUCKET_COUNT );
+            }
+
+            if( !defined( $XID_SERVICE_PORT ) || $XID_SERVICE_PORT != $bound_port )
+            {
+                my( $new_listen, $new_select ) = _open_listener( $XID_SERVICE_PORT );
+
+                if( defined( $new_listen ) )
+                {
+                    $listen->close();
+                    $listen     = $new_listen;
+                    $select     = $new_select;
+                    $bound_port = $XID_SERVICE_PORT;
+
+                    _log( $LOG_LEVEL_INFO, "XID Service is now listening on port $bound_port" );
+                }
+                else
+                {
+                    _log(
+                        $LOG_LEVEL_ERROR,
+                        "Failed to listen on port $XID_SERVICE_PORT: $OS_ERROR. Staying on $bound_port"
+                    );
+
+                    $XID_SERVICE_PORT = $bound_port;
+                }
+
+                xid_service_register();
+            }
         }
 
         ## Bucket management logic
         foreach my $bucket_id( sort { $a <=> $b } keys %$local_xid_map )
         {
-            my $current_slot    = $local_xid_map->{$bucket_id};
-            my $next_slot;
-
-            if( $bucket_id + 1 < $XID_BUCKET_COUNT )
-            {
-                $next_slot = $local_xid_map->{$bucket_id + 1};
-            }
-
-            my $max_age_sec = ( $XID_BUCKET_TIMES->[$bucket_id] * 2 );
+            my $current_slot = $local_xid_map->{$bucket_id};
+            my $now          = [gettimeofday()];
+            my $bucket_time  = _bucket_time( $XID_BUCKET_TIMES, $bucket_id );
+            my $max_age_sec  = ( $bucket_time * 2 );
+            my $slot_age     = _slot_age( $current_slot, $now );
+            
             if(
                     defined( $current_slot->{reserved} )
-                 && tv_interval( $current_slot->{reserved}, [gettimeofday()] ) >= $MAX_RESERVATION_TIME
+                 && tv_interval( $current_slot->{reserved}, $now ) >= $MAX_RESERVATION_TIME
               )
             {
                 $current_slot->{reserved} = undef;
             }
 
-            # Each bucket has it's current slot and the next replacement. This is done so that the snapshots
-            # can be aged appropriately by the time they come active. Handles / snapshots in the {next} section
-            # of the hash are not available for reservation.
+            if( defined( $current_slot->{handle} ) && !$current_slot->{handle}->ping() )
+            {
+                _retire_slot( $current_slot, $bucket_id, 'placeholder connection died' );
+                $slot_age = undef;
+            }
+
             if( !$current_slot->{next}->{handle} )
             {
                 if(
-                        (
-                            !defined( $current_slot->{reserved} )
-                         || tv_interval( $current_slot->{reserved}, [gettimeofday()] ) >= $MAX_RESERVATION_TIME
-                        )
+                        !defined( $current_slot->{reserved} )
                      && defined( $current_slot->{handle} )
-                     && tv_interval( $current_slot->{created}, [ gettimeofday()] ) < $XID_BUCKET_TIMES->[$bucket_id]
+                     && defined( $slot_age )
+                     && $slot_age < $bucket_time
                   )
                 {
-                    my $curr = $current_slot->{handle};
-
-                    if( !$curr || !$curr->ping() )
-                    {
-                        _log( $LOG_LEVEL_ERROR, "Bad snapshot $current_slot->{snapshot}" );
-                        $current_slot->{handle} = undef;
-                    }
                     next;
+                }
+
+                my $retirement = _should_retire_slot(
+                    $current_slot,
+                    $max_age_sec,
+                    $MAX_RESERVATION_TIME,
+                    $now
+                );
+
+                if( defined( $current_slot->{handle} ) && $retirement )
+                {
+                    _retire_slot(
+                        $current_slot,
+                        $bucket_id,
+                        'maximum lifetime reached'
+                    );
                 }
 
                 my $new_handle;
@@ -429,34 +771,25 @@ sub xid_service_entry() :Export( :MANDATORY )
             {
                 if( !$current_slot->{handle} )
                 {
-                    next if( !$current_slot->{next}->{handle} );
-                    $current_slot->{handle}           = $current_slot->{next}->{handle};
-                    $current_slot->{xid}              = $current_slot->{next}->{xid};
-                    $current_slot->{snapshot}         = $current_slot->{next}->{snapshot};
-                    $current_slot->{created}          = $current_slot->{next}->{created};
-                    $current_slot->{reserved}         = undef;
-                    $current_slot->{next}->{handle}   = undef;
-                    $current_slot->{next}->{xid}      = undef;
-                    $current_slot->{next}->{snapshot} = undef;
-                    $current_slot->{next}->{created}  = undef;
-                    $current_slot->{next}->{reserved} = undef;
+                    _promote_next( $current_slot );
                 }
                 else
                 {
-                    if( tv_interval( $current_slot->{created}, [ gettimeofday() ] ) >= $max_age_sec )
+                    if(
+                        _should_retire_slot(
+                            $current_slot,
+                            $max_age_sec,
+                            $MAX_RESERVATION_TIME,
+                            $now
+                        )
+                      )
                     {
-                        my $old_handle       = $current_slot->{handle};
-                        my $replace_xid      = $current_slot->{xid};
-                        my $new_xid          = $current_slot->{next}->{xid};
-                        my $replace_snapshot = $current_slot->{snapshot};
-                        my $new_snapshot     = $current_slot->{next}->{snapshot};
+                        my $old_handle = $current_slot->{handle};
+                        my $new_xid;
+                        my $new_snapshot;
 
-                        $old_handle->do( 'ROLLBACK' );
-                        $current_slot->{handle}   = $current_slot->{next}->{handle};
-                        $current_slot->{xid}      = $current_slot->{next}->{xid};
-                        $current_slot->{snapshot} = $current_slot->{next}->{snapshot};
-                        $current_slot->{created}  = $current_slot->{next}->{created};
-                        $current_slot->{reserved} = undef;
+                        _release_slot_handle( $old_handle );
+                        _promote_next( $current_slot );
 
                         if( !new_xid_placeholder( \$old_handle, \$new_xid, \$new_snapshot, $XID_IDLE_TIMEOUT ) )
                         {
@@ -473,22 +806,6 @@ sub xid_service_entry() :Export( :MANDATORY )
                             };
                         }
                     }
-                    else
-                    {
-                        my $curr = $current_slot->{handle};
-                        my $next = $current_slot->{next}->{handle};
-                        unless( defined( $curr ) && $curr->ping() )
-                        {
-                            _log( $LOG_LEVEL_ERROR, "Bad XID snapshot $current_slot->{snapshot}" );
-                            $current_slot->{handle} = undef;
-                        }
-
-                        unless( defined( $next ) && $next->ping() )
-                        {
-                            _log( $LOG_LEVEL_ERROR, "Bad next snapshot $current_slot->{next}->{snapshot}" );
-                            $current_slot->{next}->{handle} = undef;
-                        }
-                    }
                 }
             }
         }
@@ -496,92 +813,32 @@ sub xid_service_entry() :Export( :MANDATORY )
         foreach my $xid( keys %$snap_cache )
         {
             my $age = tv_interval( $snap_cache->{$xid}->{age}, [ gettimeofday() ] );
-            delete( $snap_cache->{$xid} ) if( $age > $CACHE_AGE_DEFAULT );
+            delete( $snap_cache->{$xid} ) if( $age > $cache_age );
         }
 
         check_parent_is_running();
 
-        if( $select->count() )
+        my @ready = $select->can_read( 1 );
+        if( @ready )
         {
-            my @ready = $select->can_read( 1 );
-
-            if( @ready )
+            my $client = $listen->accept();
+            if( defined( $client ) )
             {
-                my $client         = $listen->accept();
-                my $client_id      = $client->peerhost();
-                my $client_port    = $client->peerport();
-                my $candidate_data = "";
-
-                $client->recv( $candidate_data, 1024 );
-                my $xid = 0;
-
-                if( defined( $candidate_data ) && length( $candidate_data ) > 0 && $candidate_data =~ m/^\d+$/ )
-                {
-                    $xid = $candidate_data;
-                }
-                else
-                {
-                    _log( $LOG_LEVEL_ERROR, "Bad XID request from $client_id:$client_port " );
-                }
-
-                my $candidates = {};
-
-                if( $xid > 0 )
-                {
-                    if( defined $snap_cache->{$xid} )
-                    {
-                        $client->send( $snap_cache->{$xid}->{snapshot} );
-                    }
-                    else
-                    {
-                        foreach my $bucket_id( sort { $a <=> $b } keys %$local_xid_map )
-                        {
-                            my $current_slot  = $local_xid_map->{$bucket_id};
-                            my $candidate_xid = $current_slot->{xid};
-
-                            if( $candidate_xid < $xid )
-                            {
-                                $candidates->{$candidate_xid} = $bucket_id;
-                            }
-                        }
-
-                        if( scalar( keys %$candidates ) > 0 )
-                        {
-                            my @sorted_candidates  = sort { $a <=> $b } keys %$candidates;
-                            my $best_candidate     = $sorted_candidates[0];
-                            my $best_candidate_ind = $candidates->{$best_candidate};
-                            my $snapshot           = $local_xid_map->{$best_candidate_ind}->{snapshot};
-                            _log(
-                                $LOG_LEVEL_DEBUG,
-                                "Received request for Snapshot of '$xid' or better, sent '$snapshot', ($best_candidate)"
-                            );
-                            $client->send( $snapshot );
-                            $local_xid_map->{$best_candidate_ind}->{reserved} = [ gettimeofday() ];
-                            $snap_cache->{$xid} = {
-                                snapshot => $snapshot,
-                                age      => [ gettimeofday() ],
-                            };
-                        }
-                        else
-                        {
-                            $client->send( '-1' );
-                            _log( $LOG_LEVEL_DEBUG, 'No good candidate for XID requested' );
-                        }
-                    }
-                }
-
-                $client->shutdown( SHUT_RDWR );
+                $client->autoflush( 1 );
+                eval { _serve_snapshot( $client, $local_xid_map, $snap_cache ); 1 }
+                    or _log( $LOG_LEVEL_ERROR, "Error handling snapshot request: $EVAL_ERROR" );
+                eval { $client->shutdown( SHUT_RDWR ); $client->close(); 1 }
+                    or _log( $LOG_LEVEL_ERROR, "Failed to close client connection: $EVAL_ERROR" );
+            }
+            else
+            {
+                _log( $LOG_LEVEL_ERROR, "Failed to accept connection on port $bound_port: $EVAL_ERROR" );
             }
         }
-        else
-        {
-            print "Dead handle?\n";
-            # Lost the handle?
-        }
 
-        if( $handle->pg_ping < 0 )
+        if( defined( $handle ) && $handle->pg_ping < 0 )
         {
-            print "DB handle died :*(\n";
+            _log( $LOG_LEVEL_ERROR, 'DB handle died, reconnecting' );
             $handle = &db_connect( $handle );
             xid_service_register();
         }

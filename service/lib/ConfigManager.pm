@@ -163,11 +163,20 @@ sub _derive_xid_bucket_count
 
 sub _derive_xid_idle_timeout
 {
-    my $xid_bucket_times = shift;
+    my( $xid_bucket_times, $xid_max_reservation_time ) = @_;
 
     my $xid_bucket_count = _derive_xid_bucket_count( $xid_bucket_times );
 
-    return ( 1000 * $xid_bucket_times->[$xid_bucket_count - 1] + ( 1000 * 30 ) );
+    return ( 1000 * 60 ) unless( $xid_bucket_count > 0 );
+
+    $xid_max_reservation_time = 0 unless( defined( $xid_max_reservation_time ) );
+    my $max_bucket_time = $xid_bucket_times->[$xid_bucket_count - 1];
+
+    return (
+                1000 * $max_bucket_time
+              + 1000 * $xid_max_reservation_time
+              + ( 1000 * 30 )
+           );
 }
 
 Readonly::Hash my %DERIVED_CONFIG_CATALOG => (
@@ -177,7 +186,7 @@ Readonly::Hash my %DERIVED_CONFIG_CATALOG => (
     },
     xid_idle_timeout => {
         derive_func => \&_derive_xid_idle_timeout,
-        derive_from => [ 'xid_bucket_times' ],
+        derive_from => [ 'xid_bucket_times', 'xid_max_reservation_time' ],
     },
 );
 
