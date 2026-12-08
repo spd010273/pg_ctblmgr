@@ -1230,12 +1230,21 @@ sub worker_entrypoint($$)
                             
                             #worker cache refresh was here
                             update_status( { status => $WORKER_STATUS_REPLACE } );
+                           
+                            # Update cache now so that we don't miss updates
+                            &worker_cache_refresh(
+                                $handle,
+                                $pk_maintenance_object,
+                                $filter_tables,
+                                $CACHE_HASH,
+                            );
 
                             unless( &replace_cache_table( $handle, $pk_maintenance_object ) )
                             {
                                 _log( $LOG_LEVEL_FATAL, "Replacement of $CACHE_HASH->{name} failed" );
                             }
-
+                            
+                            # Update with the new definition so that columns and other stuff is correct
                             &worker_cache_refresh(
                                 $handle,
                                 $pk_maintenance_object,
