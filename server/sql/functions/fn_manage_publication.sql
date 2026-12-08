@@ -30,10 +30,16 @@ BEGIN
                             NEW.name;
         END IF;
 
-        IF( NEW.indexes::VARCHAR IS DISTINCT FROM OLD.indexes::VARCHAR ) THEN
+        IF( NEW.indexes::VARCHAR IS DISTINCT FROM OLD.indexes::VARCHAR AND NEW.definition IS NOT DISTINCT FROM OLD.definition ) THEN
+            -- Only fire index update in a transaction iff we're not also updating the definiton. We'll let the worker handle definition mediated updates to avoid a deadlock block party
             EXECUTE 'DROP INDEX IF EXISTS "ix_' || OLD.name || '"';
             EXECUTE 'CREATE UNIQUE INDEX "ix_' || NEW.name || '" ON "' || NEW.namespace || '"."' || NEW.name || '" ( ' || array_to_string( NEW.indexes, ',' ) || ')';
         END IF;
+
+        PERFORM pg_notify(
+            @extschema@.fn_get_maintenance_channel_name( NEW.namespace, NEW.name ),
+            'definition_change'
+        );
     ELSIF( TG_OP = 'DELETE' ) THEN
         DELETE FROM @extschema@.__pgctblmgr_repl_slot
               WHERE id = OLD.maintenance_object;

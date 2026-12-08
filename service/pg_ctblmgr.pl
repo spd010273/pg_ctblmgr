@@ -59,6 +59,7 @@ my $xid_service_host;
 my $got_sighup = 0;
 my $xid_service_pid = 0;
 my $TIME_BETWEEN_VACUUM = 86400;
+my $LOOP_MAINT_LIMIT = 100;
 
 sub connect_to_xid_service($$)
 {
@@ -1191,7 +1192,7 @@ sub worker_entrypoint($$)
                     }
                 }
 
-                if( $l_counter > 100 )
+                if( $l_counter > $LOOP_MAINT_LIMIT )
                 {
                     $l_counter = 0;
                     _log( $LOG_LEVEL_DEBUG, "Validating $CACHE_HASH->{name} exists" );
@@ -1227,10 +1228,10 @@ sub worker_entrypoint($$)
                                 'Cache table definition has changed, replacing the '
                               . 'cache table'
                             );
-                            
+
                             #worker cache refresh was here
                             update_status( { status => $WORKER_STATUS_REPLACE } );
-                           
+
                             # Update cache now so that we don't miss updates
                             &worker_cache_refresh(
                                 $handle,
@@ -1243,7 +1244,7 @@ sub worker_entrypoint($$)
                             {
                                 _log( $LOG_LEVEL_FATAL, "Replacement of $CACHE_HASH->{name} failed" );
                             }
-                            
+
                             # Update with the new definition so that columns and other stuff is correct
                             &worker_cache_refresh(
                                 $handle,
@@ -1299,9 +1300,26 @@ sub worker_entrypoint($$)
                 next if( !defined( $notify_data ) || length( $notify_data ) == 0 );
                 my $data;
 
+                if( $notify_data =~ /^definition_change$/ )
+                {
+                    _log(
+                        $LOG_LEVEL_INFO,
+                        'Received notification of cache table definition change'
+                    );
+                    $l_counter = $LOOP_MAINT_LIMIT + 1;
+                    next;
+                }
+
                 eval { $data = decode_json( $notify_data ); };
 
-                if( $@ || !defined( $data ) || ref( $data ) ne 'HASH' || scalar( keys( %$data ) ) == 0 )
+                if(
+                       $@
+                    || !defined( $data )
+                    || ref( $data ) ne 'HASH'
+                    || scalar( keys( %$data ) ) == 0
+                    || !exists( $data->{data} )
+                    || !exists( $data->{data}->{table_name} )
+                  )
                 {
                     _log( $LOG_LEVEL_INFO, "Got spurious or corrupt data '$notify_data' from PID $notify_pid" );
                     next;
