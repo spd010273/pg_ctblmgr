@@ -37,7 +37,7 @@ BEGIN
         END IF;
 
         IF( NEW.not_null_unique::VARCHAR IS DISTINCT FROM OLD.not_null_unique::VARCHAR AND NEW.definition IS NOT DISTINCT FROM OLD.definition ) THEN
-            EXECUTE 'DROP INDEX IF EXISTS ix_null' || OLD.name || '"';
+            EXECUTE 'DROP INDEX IF EXISTS "ix_null' || OLD.name || '"';
             EXECUTE 'CREATE UNIQUE INDEX "ix_null"' || NEW.name || '" ON "' || NEW.namespace || '"."' || NEW.name || '" ( ' || array_to_string( NEW.not_null_unique, ',' ) || ')';
         END IF;
 
