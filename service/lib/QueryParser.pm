@@ -2986,6 +2986,17 @@ sub generate_where_expressions($) :Export( :MANDATORY )
     my $where_expressions           = {};
     my $alternate_where_expressions = {};
     my $where_binds                 = {}; # mirror of above but stores absolute bind position to filter_table mapping
+    my $outer_group_cols            = {};
+
+    foreach my $bind( values %{$table_mapping->{BINDS}} )
+    {
+        next if( defined( $bind->{parent} ) || ref( $bind->{has_group} ) ne 'ARRAY' );
+        foreach my $group_column( @{$bind->{has_group}} )
+        {
+            next if( !defined( $group_column->{col} ) );
+            $outer_group_cols->{$group_column}->{col} = 1;
+        }
+    }
 
     foreach my $position( keys %{$table_mapping->{BINDS}} )
     {
@@ -3221,8 +3232,86 @@ sub generate_where_expressions($) :Export( :MANDATORY )
                     }
                     else
                     {
+                        # if a statement has a group by clause and we're filtering by a key that is
+                        # not present in the group by column, we can mess with aggregation that is
+                        # happening downstream. At this point we would emit some debugging message
+                        # and bail to let the catch-all unfiltered refresh run.
+
                         if( defined( $filters->{$schema}->{$table_name} ) )
                         {
+                            my $skip_reason;
+                            my $group = $BINDS->{$position}->{has_group};
+
+                            if( defined( $group ) && ref( $group ) eq 'ARRAY' && scalar( @$group ) > 0 )
+                            {
+                                my $group_cols = {};
+
+                                foreach my $group_column( @$group )
+                                {
+                                    next if( !defined( $group_column->{col} ) );
+                                    $group_cols->{$group_column->{col}} = 1;
+                                }
+
+                                my @changed_cols = sort { $a cmp $b } keys %{$filters->{$schema}->{$table_name}};
+                                my @bad_cols; 
+
+                                foreach my $changed_col( @changed_cols )
+                                {
+                                    if( !defined( $group_cols->{$changed_col} ) )
+                                    {
+                                        push( @bad_cols, $changed_col );
+                                    }
+                                }
+                                
+                                my $bad_column_list = join( ',', @bad_cols );
+
+                                $skip_reason = "filter column(s) $bad_column_list is not a member of the GROUP BY at query position $position" if( scalar( @bad_cols ) > 0 );
+
+                                # case 2
+                                if(
+                                       scalar( @bad_cols ) > 0
+                                    && defined( $BINDS->{$position}->{parent} )
+                                    && scalar( keys %$outer_group_cols ) > 0
+                                  )
+                                {
+                                    my $select_info    = $BINDS->{$position}->{parent};
+                                    my $mapped_columns = {};
+
+                                    foreach my $select_column( @$select_info )
+                                    {
+                                        next if( !defined( $select_column->{col} ) );
+                                        next if( defined( $select_column->{alias} ) && $select_column->{alias} ne $alias );
+
+                                        my $out_name = defined( $select_column->{name} ) ? $select_column->{name} : $select_column->{col};
+                                        $mapped_columns->{$select_column->{col}} = 1 if( defined( $outer_group_cols->{$out_name} ) );
+                                    }
+
+                                    my @unprojected_columns;
+
+                                    foreach my $changed_column( @changed_cols )
+                                    {
+                                        push( @unprojected_columns, $changed_column ) if( !defined( $mapped_columns->{$changed_column} ) );
+                                    }
+
+                                    my $unprojected_column_list = join( ',', @unprojected_columns );
+
+                                    $skip_reason = "Group column(s) $unprojected_column_list is not projected into the outer grouping" if( scalar( @unprojected_columns ) > 0 );
+                                }
+
+                                if( defined( $skip_reason ) )
+                                {
+                                    my $alias_string = '';
+                                    $alias_string = "(aliased as $alias) " if( $alias );
+                                    _log( $LOG_LEVEL_INFO, "Skipping filter for $schema.$table_name ${alias_string}at bind position $position: $skip_reason" );
+                                    
+                                    # Inject a tautology so that this position is considered later.
+                                    push( @$where_entries, 'TRUE' );
+                                    push( @$alternate_where_entries, 'TRUE' );
+                                    next;
+                                }
+
+                            }
+                            
                             my $binds = &bind_filters(
                                 {
                                     handle   => $handle,

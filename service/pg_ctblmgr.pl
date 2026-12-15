@@ -1409,6 +1409,9 @@ sub worker_entrypoint($$)
                 _log( $LOG_LEVEL_ERROR, "No where clause fragments generated for $CACHE_HASH->{name} with the following changes:" );
                 _log( $LOG_LEVEL_ERROR, Dumper( $changes ) );
                 _log( $LOG_LEVEL_ERROR, "This is likely a bogus update (or a bug). If it is not, add this table(s) to filter_tables. pg_ctblmgr will continue and run the unfiltered query to maintain data integrity." );
+                # Actually honor the above by faking out the apply loop
+                $where_expressions           = { '' => undef };
+                $alternate_where_expressions = { '' => undef };
             }
 
             $NO_TEMP_TABLES = 0;
@@ -1513,7 +1516,7 @@ sub worker_entrypoint($$)
                     next;
                 }
 
-                if( $bind_count == 0 )
+                if( $bind_count == 0 && !exists( $where_expressions->{''} ) )
                 {
                     _log( $LOG_LEVEL_ERROR, "Made no substitutions into query for $CACHE_HASH->{name} with the following changes:" );
                     _log( $LOG_LEVEL_ERROR, Dumper( $changes ) );
