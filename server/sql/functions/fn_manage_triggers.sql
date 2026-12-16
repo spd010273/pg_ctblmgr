@@ -16,6 +16,9 @@ BEGIN
         RETURN NEW;
     END IF;
 
+    -- Prevent deadlock storm when a ton of workers start on a frash DB and are all attempting to fixup their filter tables
+    PERFORM pg_advisory_xact_lock( '@extschema@.fn_manage_triggers'::REGPROC::OID::BIGINT );
+
     IF( TG_OP = 'INSERT' ) THEN
         my_record := NEW;
         FOR my_rel IN( SELECT unnest( NEW.filter ) ) LOOP
